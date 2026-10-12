@@ -1,11 +1,11 @@
 // XEH_preInit.sqf
 helmetfx_slots = [
-    ["facewear", {goggles player},  "CfgGlasses",  "Facewear"],
-    ["helmet",   {headgear player}, "CfgWeapons",   "Helmet"],
-    ["uniform",  {uniform player},  "CfgWeapons",   "Uniform"],
-    ["nvg",      {hmd player},      "CfgWeapons",   "NVG"],
-    ["backpack", {backpack player}, "CfgVehicles",  "Backpack"],
-    ["vest",     {vest player},     "CfgWeapons",   "Vest"]
+    ["facewear", {params ["_unit"]; goggles _unit},   "CfgGlasses",  "Facewear"],
+    ["helmet",   {params ["_unit"]; headgear _unit},  "CfgWeapons",  "Helmet"],
+    ["uniform",  {params ["_unit"]; uniform _unit},   "CfgWeapons",  "Uniform"],
+    ["nvg",      {params ["_unit"]; hmd _unit},       "CfgWeapons",  "NVG"],
+    ["backpack", {params ["_unit"]; backpack _unit},  "CfgVehicles", "Backpack"],
+    ["vest",     {params ["_unit"]; vest _unit},      "CfgWeapons",  "Vest"]
 ];
 
 ["helmetfx_enabled", "CHECKBOX",

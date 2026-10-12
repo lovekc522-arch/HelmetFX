@@ -34,10 +34,10 @@ helmetfx_fnc_boxMap = {
 };
 
 helmetfx_fnc_slotChain = {
-    params ["_slot", "_getter", "_root"];
+    params ["_slot", "_getter", "_root", "_unit"];
     if !(missionNamespace getVariable [format ["helmetfx_%1Enabled", _slot], true]) exitWith {""};
 
-    private _class = call _getter;
+    private _class = [_unit] call _getter;
     if (_class isEqualTo "") exitWith {""};
 
     private _chain = ([_slot] call helmetfx_fnc_boxMap) getOrDefault [toLower _class, "<none>"];
@@ -56,15 +56,23 @@ helmetfx_fnc_slotChain = {
 helmetfx_fnc_desiredChain = {
     helmetfx_lastSource = "none";
     if !(missionNamespace getVariable ["helmetfx_enabled", false]) exitWith {""};
-    if (isNull player || {!(lifeState player in ["HEALTHY", "INJURED", "INCAPACITATED"])}) exitWith {""};
+
+    private _unit = player;
+    private _remoteUnit = remoteControlled player;
+
+    if (!isNull _remoteUnit && {alive _remoteUnit}) then {
+        _unit = _remoteUnit;
+    };
+
+    if (isNull _unit || {!alive _unit}) exitWith {""};
 
     private _result = "";
     {
         _x params ["_slot", "_getter", "_root"];
-        private _chain = [_slot, _getter, _root] call helmetfx_fnc_slotChain;
+        private _chain = [_slot, _getter, _root, _unit] call helmetfx_fnc_slotChain;
         if (_chain isNotEqualTo "") exitWith {
             _result = _chain;
-            helmetfx_lastSource = format ["%1 (%2)", _slot, call _getter];
+            helmetfx_lastSource = format ["%1 (%2)", _slot, [_unit] call _getter];
         };
     } forEach helmetfx_slots;
     _result
