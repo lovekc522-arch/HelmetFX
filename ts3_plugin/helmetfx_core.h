@@ -19,6 +19,12 @@
 //   pitch pitch shifter    semi, win, mix
 //   noise breath/hiss      type(0 white,1 soft), db, breath, depth, gate
 //   limit safety limiter   ceil
+//   delay    echo                 ms, fb, mix, tone
+//   chorus   chorus               rate, depth, delay, voices, mix
+//   flange   modulated flanger    rate, depth, delay, fb, mix
+//   tremolo  tremolo              rate, depth, shape(0 sine,1 triangle,2 square)
+//   vibrato  vibrato              rate, cents
+//   deess    de-esser             hz, q, thr, ratio, max, atk, rel, mode(0 band only,1 whole signal)
 
 #include <algorithm>
 #include <atomic>
@@ -26,6 +32,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -258,6 +265,7 @@ public:
         int N = (int)buf_.size();
         for (int i = 0; i < n; ++i) {
             float pos = (float)w_ - delay_; if (pos < 0) pos += N;
+            if (pos >= N) pos -= N;   // pos = -tiny + N rounds to exactly N in float -> read one past the end
             int i0 = (int)pos, i1 = (i0 + 1 >= N) ? 0 : i0 + 1;
             float fr = pos - i0;
             float d = buf_[i0] * (1 - fr) + buf_[i1] * fr;
@@ -353,6 +361,7 @@ public:
 private:
     float read(int w, float d, int N) const {
         float pos = (float)w - d; if (pos < 0) pos += N;
+        if (pos >= N) pos -= N;   // same float rounding trap as Comb
         int i0 = (int)pos, i1 = (i0 + 1 >= N) ? 0 : i0 + 1;
         float fr = pos - i0;
         return buf_[i0] * (1 - fr) + buf_[i1] * fr;
@@ -420,9 +429,208 @@ private:
     float ceil_ = 0.89f, rel_ = 0.999f, g_ = 1.f;
 };
 
+struct Lfo {
+    float s = 0.f, c = 1.f, w = 0.f;
+    void set(float hz, float sr) { w = 2.f * std::sin(PI * hz / sr); }
+    void setPhase(float rad) { s = std::sin(rad); c = std::cos(rad); }
+    float next() { s += w * c; c -= w * s; return s; }
+    void renorm() { float k = s * s + c * c - w * s * c; if (k > 1e-12f) { float g = 1.f / std::sqrt(k); s *= g; c *= g; } }
+};
+
+struct DelayLine {
+    std::vector<float> b; unsigned mask = 0, w = 0;
+    void init(int maxSamples) {
+        unsigned n = 16; while (n < (unsigned)maxSamples + 8) n <<= 1;
+        b.assign(n, 0.f); mask = n - 1; w = 0;
+    }
+    void push(float x) { b[w & mask] = x; ++w; }
+    float readInt(int d) const { return b[(w - 1 - (unsigned)d) & mask]; }
+    float read(float d) const {
+        int di = (int)d; float t = d - (float)di;
+        unsigned base = w - 1 - (unsigned)di;
+        float y0 = b[(base + 1) & mask], y1 = b[base & mask], y2 = b[(base - 1) & mask], y3 = b[(base - 2) & mask];
+        float c1 = 0.5f * (y2 - y0);
+        float c2 = y0 - 2.5f * y1 + 2.f * y2 - 0.5f * y3;
+        float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+        return ((c3 * t + c2) * t + c1) * t + y1;
+    }
+};
+
+class Tremolo : public Stage {
+public:
+    void setParams(const ParamMap& p, float sr) override {
+        sr_ = sr;
+        rate_ = param(p, "rate", 5.f, 0.1f, 40.f);
+        depth_ = param(p, "depth", 0.5f, 0.f, 1.f);
+        shape_ = (int)param(p, "shape", 0.f, 0.f, 2.f);
+        lfo_.set(rate_, sr); lfo_.setPhase(0.f);
+        phase_ = 0.f;
+    }
+    void process(float* buf, int n) override {
+        const float inc = rate_ / sr_;
+        for (int i = 0; i < n; ++i) {
+            float u;
+            if (shape_ == 1) { phase_ += inc; if (phase_ >= 1.f) phase_ -= 1.f; u = std::fabs(2.f * phase_ - 1.f); }
+            else {
+                float s = lfo_.next();
+                if (shape_ == 2) s = clampf(4.f * s, -1.f, 1.f);
+                u = 0.5f * (1.f + s);
+            }
+            buf[i] *= 1.f - depth_ * u;
+        }
+        lfo_.renorm();
+    }
+private:
+    Lfo lfo_; float sr_ = 48000, rate_ = 5, depth_ = 0.5f, phase_ = 0; int shape_ = 0;
+};
+
+class Vibrato : public Stage {
+public:
+    void setParams(const ParamMap& p, float sr) override {
+        float rate = param(p, "rate", 5.f, 0.5f, 15.f);
+        float cents = param(p, "cents", 30.f, 0.f, 200.f);
+        float delta = std::pow(2.f, cents / 1200.f) - 1.f;
+        float D = std::min(delta / (2.f * PI * rate), 0.008f) * sr;
+        D_ = D;
+        center_ = D + 2.f;
+        line_.init((int)(center_ + D + 8.f));
+        lfo_.set(rate, sr); lfo_.setPhase(0.f);
+    }
+    int latencySamples() const override { return (int)(center_ + 0.5f); }
+    void process(float* buf, int n) override {
+        for (int i = 0; i < n; ++i) {
+            line_.push(buf[i]);
+            buf[i] = line_.read(center_ + D_ * lfo_.next());
+        }
+        lfo_.renorm();
+    }
+private:
+    DelayLine line_; Lfo lfo_; float D_ = 0, center_ = 2;
+};
+
+class Chorus : public Stage {
+public:
+    void setParams(const ParamMap& p, float sr) override {
+        float rate = param(p, "rate", 0.8f, 0.05f, 5.f);
+        depth_ = param(p, "depth", 4.f, 0.f, 10.f) * 0.001f * sr;
+        float delay = param(p, "delay", 18.f, 5.f, 40.f) * 0.001f * sr;
+        V_ = (int)param(p, "voices", 3.f, 1.f, 4.f);
+        mix_ = param(p, "mix", 0.5f, 0.f, 1.f);
+        line_.init((int)(delay * 1.4f + depth_ + 16.f));
+        for (int v = 0; v < V_; ++v) {
+            float spread = (float)v - 0.5f * (float)(V_ - 1);
+            center_[v] = std::max(delay * (1.f + 0.15f * spread), depth_ + 2.f);
+            lfo_[v].set(rate * (1.f + 0.11f * (float)v), sr);
+            lfo_[v].setPhase(2.f * PI * (float)v / (float)V_);
+        }
+    }
+    void process(float* buf, int n) override {
+        const float wetG = 0.5f * mix_ / (float)V_, dryG = 1.f - 0.5f * mix_;
+        for (int i = 0; i < n; ++i) {
+            line_.push(buf[i]);
+            float wet = 0.f;
+            for (int v = 0; v < V_; ++v) wet += line_.read(center_[v] + depth_ * lfo_[v].next());
+            buf[i] = buf[i] * dryG + wet * wetG;
+        }
+        for (int v = 0; v < V_; ++v) lfo_[v].renorm();
+    }
+private:
+    DelayLine line_; Lfo lfo_[4]; float center_[4] = {}; float depth_ = 0, mix_ = 0.5f; int V_ = 3;
+};
+
+class Flanger : public Stage {
+public:
+    void setParams(const ParamMap& p, float sr) override {
+        float rate = param(p, "rate", 0.3f, 0.05f, 5.f);
+        depth_ = param(p, "depth", 2.f, 0.f, 5.f) * 0.001f * sr;
+        center_ = std::max(param(p, "delay", 3.f, 0.5f, 10.f) * 0.001f * sr, depth_ + 2.f);
+        fb_ = param(p, "fb", 0.5f, -0.95f, 0.95f);
+        mix_ = param(p, "mix", 0.5f, 0.f, 1.f);
+        line_.init((int)(center_ + depth_ + 16.f));
+        lfo_.set(rate, sr); lfo_.setPhase(0.f);
+    }
+    void process(float* buf, int n) override {
+        const float wetG = 0.5f * mix_, dryG = 1.f - 0.5f * mix_;
+        for (int i = 0; i < n; ++i) {
+            float d = line_.read(center_ + depth_ * lfo_.next());
+            line_.push(buf[i] + fb_ * d);
+            buf[i] = buf[i] * dryG + d * wetG;
+        }
+        lfo_.renorm();
+    }
+private:
+    DelayLine line_; Lfo lfo_; float depth_ = 0, center_ = 100, fb_ = 0.5f, mix_ = 0.5f;
+};
+
+class Delay : public Stage {
+public:
+    void setParams(const ParamMap& p, float sr) override {
+        int t = (int)(param(p, "ms", 250.f, 5.f, 2000.f) * 0.001f * sr);
+        fb_ = param(p, "fb", 0.35f, 0.f, 0.95f);
+        mix_ = param(p, "mix", 0.3f, 0.f, 1.f);
+        float tone = param(p, "tone", 4500.f, 500.f, 16000.f);
+        lpc_ = std::exp(-2.f * PI * tone / sr);
+        t_ = std::max(t, 1);
+        line_.init(t_ + 8); lp_ = 0.f;
+    }
+    void process(float* buf, int n) override {
+        for (int i = 0; i < n; ++i) {
+            float d = line_.readInt(t_ - 1);
+            lp_ = d + lpc_ * (lp_ - d);
+            line_.push(buf[i] + fb_ * lp_);
+            buf[i] += mix_ * d;
+        }
+    }
+private:
+    DelayLine line_; int t_ = 1; float fb_ = 0.35f, mix_ = 0.3f, lpc_ = 0.f, lp_ = 0.f;
+};
+
+class DeEsser : public Stage {
+public:
+    void setParams(const ParamMap& p, float sr) override {
+        float hz = param(p, "hz", 6500.f, 2000.f, 14000.f);
+        hz = std::min(hz, 0.45f * sr);
+        float q = param(p, "q", 1.2f, 0.3f, 6.f);
+        thrLin_ = dbToLin(param(p, "thr", -30.f, -70.f, 0.f));
+        float ratio = param(p, "ratio", 4.f, 1.f, 20.f);
+        expo_ = 1.f - 1.f / ratio;
+        floor_ = dbToLin(-param(p, "max", 12.f, 0.f, 30.f));
+        atk_ = std::exp(-1.f / (sr * param(p, "atk", 0.5f, 0.05f, 20.f) * 0.001f));
+        rel_ = std::exp(-1.f / (sr * param(p, "rel", 50.f, 5.f, 500.f) * 0.001f));
+        detAtk_ = std::exp(-1.f / (sr * 0.0002f));
+        detRel_ = std::exp(-1.f / (sr * 0.003f));
+        wide_ = param(p, "mode", 0.f, 0.f, 1.f) >= 0.5f;
+        float w = 2.f * PI * hz / sr, alpha = std::sin(w) / (2.f * q), a0 = 1.f + alpha;
+        b0_ = alpha / a0; b2_ = -alpha / a0; a1_ = -2.f * std::cos(w) / a0; a2_ = (1.f - alpha) / a0;
+    }
+    void process(float* buf, int n) override {
+        for (int i = 0; i < n; ++i) {
+            float x = buf[i];
+            float band = b0_ * x + z1_;
+            z1_ = -a1_ * band + z2_;
+            z2_ = b2_ * x - a2_ * band;
+            float a = std::fabs(band);
+            env_ = a + (a > env_ ? detAtk_ : detRel_) * (env_ - a);
+            float target = 1.f;
+            if (env_ > thrLin_) {
+                target = std::pow(thrLin_ / env_, expo_);
+                if (target < floor_) target = floor_;
+            }
+            g_ = target + (target < g_ ? atk_ : rel_) * (g_ - target);
+            buf[i] = wide_ ? x * g_ : x - (1.f - g_) * band;
+        }
+    }
+private:
+    float b0_ = 0, b2_ = 0, a1_ = 0, a2_ = 0, z1_ = 0, z2_ = 0;
+    float thrLin_ = 0.03f, expo_ = 0.75f, floor_ = 0.25f, atk_ = 0.9f, rel_ = 0.999f, detAtk_ = 0.9f, detRel_ = 0.99f;
+    float env_ = 0, g_ = 1; bool wide_ = false;
+};
+
 // full chain and staging
 struct Chain {
     std::vector<std::unique_ptr<Stage>> stages;
+    // set by the audio thread when a stage produced NaN/Inf
+    std::atomic<bool> poisoned{false};
     void process(float* buf, int n) { for (auto& s : stages) s->process(buf, n); }
     int latencySamples() const {
         int t = 0; for (auto& s : stages) t += s->latencySamples(); return t;
@@ -454,6 +662,12 @@ static const std::map<std::string, Factory>& registry() {
         {"pitch",  maker<PitchShift>()},
         {"noise",  maker<Noise>()},
         {"limit",  maker<Limiter>()},
+        {"delay",   maker<Delay>()},
+        {"chorus",  maker<Chorus>()},
+        {"flange",  maker<Flanger>()},
+        {"tremolo", maker<Tremolo>()},
+        {"vibrato", maker<Vibrato>()},
+        {"deess",   maker<DeEsser>()},
     };
     return r;
 }
@@ -533,8 +747,19 @@ void onMicChunk(int16_t* samples, int count) {
     static thread_local std::vector<float> scratch;
     if ((int)scratch.size() < count) scratch.resize(count);
 
+    // a chain that produced NaN/Inf is bypassed until the net thread swaps in a fresh one
+    if (chain->poisoned.load(std::memory_order_relaxed)) return;
+
     for (int i = 0; i < count; ++i) scratch[i] = samples[i] / 32768.f;
     chain->process(scratch.data(), count);
+
+    for (int i = 0; i < count; ++i) {
+        float v = scratch[i];
+        if (!(std::fabs(v) <= 1e9f)) {   // false for NaN, +-Inf and absurd values
+            chain->poisoned.store(true, std::memory_order_relaxed);
+            return;
+        }
+    }
     for (int i = 0; i < count; ++i)
         samples[i] = (int16_t)(clampf(scratch[i], -1.f, 1.f) * 32767.f);
 }

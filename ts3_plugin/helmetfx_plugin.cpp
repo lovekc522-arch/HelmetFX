@@ -101,7 +101,16 @@ static void netLoop() {
                     for (auto& w : warn) fxlog("  warning: %s", w.c_str());
                 }
             }
-        } else {
+        }
+        if (!current.empty()) {
+            auto live = g_holder.grab();
+            if (live && live->poisoned.load()) {
+                std::vector<std::string> warn;
+                g_holder.publish(buildChain(current, kSampleRate, &warn));
+                fxlog("chain produced NaN/Inf, rebuilt: %s", current.c_str());
+            }
+        }
+        if (n <= 0) {
             if (!current.empty() && now - last > std::chrono::seconds(8)) {
                 g_holder.publish(nullptr); current.clear(); g_stageCount = 0;
                 fxlog("no heartbeat, chain cleared");
@@ -117,7 +126,7 @@ static void netLoop() {
 
 // TS3 plugin exports
 const char* ts3plugin_name()        { return "HelmetFX"; }
-const char* ts3plugin_version()     { return "0.2"; }
+const char* ts3plugin_version()     { return "0.3"; }
 int         ts3plugin_apiVersion()  { return 26; }   // SDK 26
 const char* ts3plugin_author()      { return "Kacie H."; } // im awesome :)
 const char* ts3plugin_description() { return "Local voice effect chain driven by Arma 3."; }
